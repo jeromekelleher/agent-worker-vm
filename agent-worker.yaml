@@ -1,0 +1,282 @@
+#cloud-config
+package_update: true
+package_upgrade: false
+
+packages:
+  # Basics that the provisioning script and the agents rely on
+  - git
+  - curl
+  - rsync
+  - vim
+  - tmux
+  - jq
+  - unzip
+  # C toolchain and the libraries needed to build tskit-dev projects
+  - build-essential
+  - clang
+  - autoconf
+  - automake
+  - libtool
+  - pkg-config
+  - ninja-build
+  - valgrind
+  - libcunit1-dev
+  - libconfig-dev
+  - libgsl-dev
+  - python3-dev
+  # Documentation builds
+  - doxygen
+  - pandoc
+  - poppler-utils
+  # Genetics tools used by the sgkit-dev test suites
+  - bcftools
+  - plink1.9
+  - plink2
+  # Containers
+  - docker.io
+  - docker-compose
+  # Node, for Codex
+  - npm
+  # The groups below are on the original VM for particular projects. They are
+  # left out by default because they are large or rarely needed.
+  # biofuse and I/O benchmarking:
+  # - libfuse3-dev
+  # - fio
+  # - stress-ng
+  # - eatmydata
+  # Papers (well over 1GB):
+  # - latexmk
+  # - latexdiff
+  # - texlive-xetex
+  # - texlive-fonts-recommended
+  # - texlive-fonts-extra
+  # Headless browser testing (Chrome for Testing itself is a manual install):
+  # - xvfb
+  # - fonts-liberation
+  # - fonts-noto-color-emoji
+  # - libnss3
+  # - libgbm1
+  # - libasound2t64
+  # Android builds:
+  # - openjdk-21-jdk-headless
+
+users:
+  - default
+
+write_files:
+  # Dotfiles for the ubuntu user. That user doesn't exist yet on every cloud
+  # when write_files runs, so they are staged here and copied into place by
+  # the provisioning script.
+  - path: /usr/local/share/agent-worker/home/.profile.d/local-bin.sh
+    content: |
+      export PATH="$HOME/.local/bin:$PATH"
+
+  - path: /usr/local/share/agent-worker/home/.profile.d/jk.sh
+    content: |
+      set -o vi
+      export EDITOR=vim
+      # Disable CTRL-S freezing the terminal.
+      [ -t 0 ] && stty -ixon
+
+  - path: /usr/local/share/agent-worker/home/.tmux.conf
+    content: |
+      set-window-option -g mode-keys vi
+
+      # Visual notification when a pane rings the tmux bell (used by the
+      # Claude Code Notification hook via printf '\a').
+      set -g visual-bell on
+      set -g window-status-bell-style "fg=black,bg=yellow,bold"
+
+  - path: /usr/local/share/agent-worker/home/.gitconfig
+    content: |
+      [user]
+        name = Jerome Kelleher
+        email = 2664569+jeromekelleher@users.noreply.github.com
+
+  - path: /usr/local/share/agent-worker/home/.claude/settings.json
+    content: |
+      {
+        "hooks": {
+          "Notification": [
+            {
+              "matcher": "",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "printf '\\a'"
+                }
+              ]
+            }
+          ]
+        }
+      }
+
+  - path: /usr/local/sbin/provision-agent-worker.sh
+    owner: root:root
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      USERNAME="ubuntu"
+      HOME_DIR="/home/${USERNAME}"
+      DOTFILES_DIR="/usr/local/share/agent-worker/home"
+
+      log() {
+        echo "[provision] $*"
+      }
+
+      run_as_user() {
+        sudo -u "${USERNAME}" -H bash -lc "$*"
+      }
+
+      log "Starting provisioning at $(date)"
+      log "Target user: ${USERNAME} (HOME=${HOME_DIR})"
+
+      ensure_user() {
+        # Stock Ubuntu cloud images (EC2, multipass) already have the ubuntu
+        # user with its keys. Some clouds' images (e.g. DigitalOcean) only
+        # have root, and put the account's SSH keys there.
+        if ! id "${USERNAME}" >/dev/null 2>&1; then
+          log "Creating user ${USERNAME}"
+          useradd --create-home --shell /bin/bash --groups sudo,adm "${USERNAME}"
+          echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" >"/etc/sudoers.d/90-${USERNAME}"
+          chmod 440 "/etc/sudoers.d/90-${USERNAME}"
+          install -d -m 700 -o "${USERNAME}" -g "${USERNAME}" "${HOME_DIR}/.ssh"
+          install -m 600 -o "${USERNAME}" -g "${USERNAME}" \
+            /root/.ssh/authorized_keys "${HOME_DIR}/.ssh/authorized_keys"
+        fi
+        # The docker group comes from the docker.io package.
+        usermod --append --groups docker "${USERNAME}"
+      }
+
+      install_dotfiles() {
+        log "Installing dotfiles"
+        run_as_user "cp -rT '${DOTFILES_DIR}' '${HOME_DIR}'"
+        run_as_user "mkdir -p '${HOME_DIR}/.local/bin' '${HOME_DIR}/agents-work'"
+
+        # Ensure ~/.profile sources ~/.profile.d
+        if ! grep -q 'profile.d' "${HOME_DIR}/.profile"; then
+          cat >>"${HOME_DIR}/.profile" <<'EOF'
+
+      # Added by provision-agent-worker.sh
+      if [ -d "$HOME/.profile.d" ]; then
+        for s in "$HOME"/.profile.d/*.sh; do
+          [ -r "$s" ] && . "$s"
+        done
+      fi
+      EOF
+        fi
+      }
+
+      install_gh() {
+        log "Installing GitHub CLI"
+        mkdir -p -m 755 /etc/apt/keyrings
+        curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+          -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
+        chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+          >/etc/apt/sources.list.d/github-cli.list
+        apt-get update -qq
+        apt-get install -y -qq gh
+      }
+
+      install_uv() {
+        log "Installing uv"
+        run_as_user "curl -LsSf https://astral.sh/uv/install.sh | sh"
+      }
+
+      install_uv_tools() {
+        log "Installing uv tools"
+        # Newer than the apt versions, and first on the PATH.
+        run_as_user "uv tool install meson"
+        run_as_user "uv tool install ninja"
+        run_as_user "uv tool install gcovr"
+      }
+
+      install_claude() {
+        log "Installing Claude Code"
+        run_as_user "curl -fsSL https://claude.ai/install.sh | bash"
+      }
+
+      install_codex() {
+        log "Installing Codex"
+        run_as_user "sudo npm i -g @openai/codex"
+      }
+
+      sanity_checks() {
+        log "Running sanity checks"
+        run_as_user "command -v uv && uv --version"
+        run_as_user "command -v gh && gh --version"
+        run_as_user "command -v meson && meson --version"
+        run_as_user "command -v gcovr && gcovr --version"
+        run_as_user "command -v docker && docker --version"
+        run_as_user "command -v claude && claude --version || true"
+        run_as_user "command -v codex && codex --version || true"
+      }
+
+      ensure_user
+      install_dotfiles
+      install_gh
+      install_uv
+      install_uv_tools
+      install_claude
+      install_codex
+      sanity_checks
+
+      log "Finished provisioning at $(date)"
+
+  # Logs gh and git in as the agents' GitHub account, using a token that has
+  # been put in ~/.bot-token by hand. Run as the ubuntu user.
+  - path: /usr/local/bin/setup-github-bot.sh
+    owner: root:root
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      BOT_USER="jeromekelleher-bot"
+      TOKEN_FILE="${HOME}/.bot-token"
+
+      if [ ! -r "${TOKEN_FILE}" ]; then
+        echo "No token at ${TOKEN_FILE}; copy the ${BOT_USER} token there first." >&2
+        exit 1
+      fi
+      chmod 600 "${TOKEN_FILE}"
+
+      # The bot token only has public_repo + read:org scopes. `gh auth login
+      # --with-token` refuses tokens without the repo scope, so write gh's
+      # config file directly instead.
+      mkdir -p "${HOME}/.config/gh"
+      chmod 700 "${HOME}/.config/gh"
+      umask 077
+      token=$(tr -d '[:space:]' <"${TOKEN_FILE}")
+      cat >"${HOME}/.config/gh/hosts.yml" <<EOF
+      github.com:
+          users:
+              ${BOT_USER}:
+                  oauth_token: ${token}
+          git_protocol: https
+          oauth_token: ${token}
+          user: ${BOT_USER}
+      EOF
+      unset token
+
+      # Use gh as git's credential helper for https://github.com
+      gh auth setup-git
+
+      login=$(gh api user --jq .login)
+      if [ "${login}" != "${BOT_USER}" ]; then
+        echo "Token belongs to ${login}, expected ${BOT_USER}" >&2
+        exit 1
+      fi
+      echo "gh and git authenticated as ${login}"
+
+runcmd:
+  - [ bash, -lc, "set -o pipefail; /usr/local/sbin/provision-agent-worker.sh 2>&1 | tee /var/log/provision-agent-worker.log" ]
+
+final_message: |
+  cloud-init finished.
+  Provision log: /var/log/provision-agent-worker.log
+  Cloud-init logs: /var/log/cloud-init.log
+                 /var/log/cloud-init-output.log
